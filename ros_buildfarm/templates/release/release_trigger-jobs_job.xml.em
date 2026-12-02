@@ -60,10 +60,11 @@ if missed_jobs:
   <scmCheckoutRetryCount>2</scmCheckoutRetryCount>
   <assignedNode>agent_on_master</assignedNode>
   <canRoam>false</canRoam>
-  <disabled>false</disabled>
+  <disabled>@('true' if vars().get('disabled') else 'false')</disabled>
   <blockBuildWhenDownstreamBuilding>false</blockBuildWhenDownstreamBuilding>
   <blockBuildWhenUpstreamBuilding>false</blockBuildWhenUpstreamBuilding>
   <triggers>
+@[if not vars().get('disable_cron_triggers')]@
 @[if not missed_jobs]@
 @(SNIPPET(
     'trigger_timer',
@@ -74,6 +75,7 @@ if missed_jobs:
     'trigger_timer',
     spec='0 1 * * *',
 ))@
+@[end if]@
 @[end if]@
   </triggers>
   <concurrentBuild>false</concurrentBuild>

@@ -51,10 +51,12 @@
   <blockBuildWhenDownstreamBuilding>false</blockBuildWhenDownstreamBuilding>
   <blockBuildWhenUpstreamBuilding>false</blockBuildWhenUpstreamBuilding>
   <triggers>
+@[if not vars().get('disable_cron_triggers')]@
 @(SNIPPET(
     'trigger_timer',
     spec='0 23 * * *',
 ))@
+@[end if]@
   </triggers>
   <concurrentBuild>false</concurrentBuild>
   <builders>
