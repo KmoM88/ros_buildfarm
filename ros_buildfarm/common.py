@@ -244,31 +244,41 @@ def get_release_job_prefix(rosdistro_name, release_build_name=None):
 
 
 def get_release_view_name(
-        rosdistro_name, release_build_name, os_name, os_code_name, arch):
+        rosdistro_name, release_build_name, os_name, os_code_name, arch,
+        isolate_by_build_name=False):
     if arch == 'source':
         return get_release_source_view_name(
-            rosdistro_name, os_name, os_code_name)
+            rosdistro_name, os_name, os_code_name,
+            release_build_name=release_build_name if isolate_by_build_name else None)
     else:
         return get_release_binary_view_name(
             rosdistro_name, release_build_name, os_name, os_code_name, arch)
 
 
-def get_release_source_view_prefix(rosdistro_name):
-    return '%s%s' % (rosdistro_name[0].upper(), 'src')
+def get_release_source_view_prefix(rosdistro_name, release_build_name=None):
+    prefix = '%s%s' % (rosdistro_name[0].upper(), 'src')
+    if release_build_name is not None:
+        short_release_build_name = get_short_build_name(release_build_name)
+        if short_release_build_name:
+            prefix += '_%s' % short_release_build_name
+    return prefix
 
 
 def get_release_source_view_name(
-        rosdistro_name, os_name, os_code_name):
+        rosdistro_name, os_name, os_code_name, release_build_name=None):
     return '%s_%s%s' % (
-        get_release_source_view_prefix(rosdistro_name),
+        get_release_source_view_prefix(
+            rosdistro_name, release_build_name=release_build_name),
         get_short_os_name(os_name),
         get_short_os_code_name(os_code_name))
 
 
 def get_sourcedeb_job_name(rosdistro_name, release_build_name,
-                           pkg_name, os_name, os_code_name):
+                           pkg_name, os_name, os_code_name,
+                           isolate_by_build_name=False):
     view_name = get_release_source_view_name(
-        rosdistro_name, os_name, os_code_name)
+        rosdistro_name, os_name, os_code_name,
+        release_build_name=release_build_name if isolate_by_build_name else None)
     return '%s__%s__%s_%s__source' % \
         (view_name, pkg_name, os_name, os_code_name)
 
@@ -444,15 +454,18 @@ def get_release_job_urls(
     # first add all source jobs
     for release_build_name in sorted(release_build_files.keys()):
         build_file = release_build_files[release_build_name]
+        isolate = getattr(build_file, 'isolate_by_build_name', False)
         for os_name in sorted(build_file.targets.keys()):
             for os_code_name in sorted(build_file.targets[os_name].keys()):
                 job_url = _get_job_url(
                     jenkins_url,
                     get_release_source_view_name(
-                        rosdistro_name, os_name, os_code_name),
+                        rosdistro_name, os_name, os_code_name,
+                        release_build_name=release_build_name if isolate else None),
                     get_sourcedeb_job_name(
                         rosdistro_name, release_build_name,
-                        package_name, os_name, os_code_name)
+                        package_name, os_name, os_code_name,
+                        isolate_by_build_name=isolate)
                 )
                 if job_url not in urls:
                     urls.append(job_url)

@@ -14,6 +14,31 @@
 
 from .build_file import BuildFile
 
+VALID_JOB_TYPES = ('freestyle', 'pipeline')
+VALID_ORCHESTRATION_MODES = ('reverse-trigger', 'wave-orchestrator')
+VALID_DOCKER_MODES = ('baseline',)
+VALID_UPLOAD_MODES = ('publish-over-ssh', 'sshagent')
+
+
+def _parse_bool(data, key, default):
+    if key not in data:
+        return default
+    val = data[key]
+    if not isinstance(val, bool):
+        raise ValueError("'%s' must be a boolean, got %r" % (key, val))
+    return val
+
+
+def _parse_optional_str(data, key, default=None):
+    if key not in data or data[key] is None:
+        if default is not None and key in data and data[key] is None:
+            raise ValueError("'%s' must be a non-empty string" % key)
+        return default
+    val = data[key]
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError("'%s' must be a non-empty string, got %r" % (key, val))
+    return val
+
 
 class ReleaseBuildFile(BuildFile):
 
@@ -132,6 +157,75 @@ class ReleaseBuildFile(BuildFile):
             if 'run_package_tests' in data['package_dependency_behavior']:
                 self.run_package_tests = \
                     bool(data['package_dependency_behavior']['run_package_tests'])
+
+        self.isolate_by_build_name = _parse_bool(data, 'isolate_by_build_name', False)
+        self.disable_cron_triggers = _parse_bool(
+            data, 'disable_cron_triggers', self.isolate_by_build_name)
+
+        has_job_type = 'job_type' in data
+        has_pipeline_jobs = 'pipeline_jobs' in data
+        if has_job_type:
+            raw_job_type = _parse_optional_str(data, 'job_type')
+            if raw_job_type not in VALID_JOB_TYPES:
+                raise ValueError("Unsupported 'job_type': %r" % (raw_job_type,))
+        if has_pipeline_jobs:
+            raw_pipeline_jobs = _parse_bool(data, 'pipeline_jobs', False)
+        if has_job_type and has_pipeline_jobs:
+            if (raw_job_type == 'pipeline') != raw_pipeline_jobs:
+                raise ValueError(
+                    "Conflicting 'job_type' (%r) and 'pipeline_jobs' (%r)"
+                    % (raw_job_type, raw_pipeline_jobs))
+            self.job_type, self.pipeline_jobs = raw_job_type, raw_pipeline_jobs
+        elif has_job_type:
+            self.job_type = raw_job_type
+            self.pipeline_jobs = (raw_job_type == 'pipeline')
+        elif has_pipeline_jobs:
+            self.pipeline_jobs = raw_pipeline_jobs
+            self.job_type = 'pipeline' if raw_pipeline_jobs else 'freestyle'
+        else:
+            self.job_type, self.pipeline_jobs = 'freestyle', False
+
+        expected_orch = 'wave-orchestrator' if self.pipeline_jobs else 'reverse-trigger'
+        self.orchestration_mode = _parse_optional_str(
+            data, 'orchestration_mode', expected_orch)
+        if self.orchestration_mode not in VALID_ORCHESTRATION_MODES:
+            raise ValueError(
+                "Unsupported 'orchestration_mode': %r" % (self.orchestration_mode,))
+        if self.orchestration_mode != expected_orch:
+            raise ValueError(
+                "job_type %r requires 'orchestration_mode' == %r, got %r"
+                % (self.job_type, expected_orch, self.orchestration_mode))
+
+        self.docker_mode = _parse_optional_str(data, 'docker_mode', 'baseline')
+        if self.docker_mode not in VALID_DOCKER_MODES:
+            raise ValueError("Unsupported 'docker_mode': %r" % (self.docker_mode,))
+
+        self.upload_mode = _parse_optional_str(data, 'upload_mode', 'publish-over-ssh')
+        if self.upload_mode not in VALID_UPLOAD_MODES:
+            raise ValueError("Unsupported 'upload_mode': %r" % (self.upload_mode,))
+        self.ssh_config_name = _parse_optional_str(data, 'ssh_config_name', 'repo')
+
+        self.pipeline_library_name = _parse_optional_str(
+            data, 'pipeline_library_name', 'ros-buildfarm-pipelines')
+        self.pipeline_library_version = _parse_optional_str(
+            data, 'pipeline_library_version', 'main')
+        self.pipeline_shared_library = _parse_optional_str(
+            data, 'pipeline_shared_library',
+            '%s@%s' % (self.pipeline_library_name, self.pipeline_library_version))
+
+        self.ros_buildfarm_repository_url = _parse_optional_str(
+            data, 'ros_buildfarm_repository_url')
+        self.ros_buildfarm_repository_version = _parse_optional_str(
+            data, 'ros_buildfarm_repository_version')
+
+        self.slice_packages = None
+        if 'slice_packages' in data and data['slice_packages'] is not None:
+            raw_slice = data['slice_packages']
+            if not isinstance(raw_slice, list) or not raw_slice or not all(
+                isinstance(p, str) and p.strip() for p in raw_slice
+            ):
+                raise ValueError("'slice_packages' must be a non-empty list of strings")
+            self.slice_packages = list(raw_slice)
 
     def filter_packages(self, package_names):
         res = set(package_names)
