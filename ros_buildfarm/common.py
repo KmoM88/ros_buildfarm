@@ -243,6 +243,16 @@ def get_release_job_prefix(rosdistro_name, release_build_name=None):
     return prefix
 
 
+def get_import_package_job_name(rosdistro_name, package_format, release_build_name=None):
+    p = get_release_job_prefix(rosdistro_name, release_build_name=release_build_name)
+    return '%s_import-package%s' % (p, '' if package_format == 'deb' else '-' + package_format)
+
+
+def get_sync_packages_to_testing_job_name(rosdistro_name, os_name, os_code_name, arch, release_build_name=None):
+    p = get_release_job_prefix(rosdistro_name, release_build_name=release_build_name)
+    return '%s_sync-packages-to-testing%s_%s_%s' % (p, '' if package_format_mapping[os_name] == 'deb' else '_' + os_name, os_code_name, arch)
+
+
 def get_release_view_name(
         rosdistro_name, release_build_name, os_name, os_code_name, arch,
         isolate_by_build_name=False):

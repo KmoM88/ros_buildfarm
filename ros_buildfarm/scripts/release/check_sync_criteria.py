@@ -74,6 +74,8 @@ def check_sync_criteria(
     binary_packages = {}
     all_pkg_names = dist_file.release_packages.keys()
     pkg_names = build_file.filter_packages(all_pkg_names)
+    if build_file.slice_packages:
+        pkg_names &= set(build_file.slice_packages)
     for pkg_name in sorted(pkg_names):
         debian_pkg_name = get_os_package_name(rosdistro_name, pkg_name)
         binary_packages[pkg_name] = debian_pkg_name in repo_index

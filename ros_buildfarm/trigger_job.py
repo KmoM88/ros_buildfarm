@@ -68,6 +68,8 @@ def trigger_release_jobs(
 
     pkg_names = dist_file.release_packages.keys()
     pkg_names = build_file.filter_packages(pkg_names)
+    if build_file.slice_packages:
+        pkg_names &= set(build_file.slice_packages)
 
     triggered_jobs = []
     skipped_jobs = []
@@ -90,7 +92,8 @@ def trigger_release_jobs(
         for target in targets:
             job_name = get_sourcedeb_job_name(
                 rosdistro_name, release_build_name,
-                pkg_name, target.os_name, target.os_code_name)
+                pkg_name, target.os_name, target.os_code_name,
+                isolate_by_build_name=build_file.isolate_by_build_name)
             if target.arch != 'source':
                 # binary job can be skipped if source job was triggered
                 if job_name in triggered_jobs:

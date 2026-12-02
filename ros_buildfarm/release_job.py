@@ -155,7 +155,7 @@ def configure_release_jobs(
     job_name, job_config = configure_sync_packages_to_main_job(
         config_url, rosdistro_name, release_build_name,
         config=config, build_file=build_file, jenkins=jenkins, dry_run=dry_run)
-    if not isinstance(jenkins, JenkinsProxy):
+    if job_name and not isinstance(jenkins, JenkinsProxy):
         all_job_configs[job_name] = job_config
 
     for os_name, os_code_name in platforms:
@@ -175,7 +175,7 @@ def configure_release_jobs(
             targets.append((os_name, os_code_name, arch))
     views = configure_release_views(
         jenkins, rosdistro_name, release_build_name, targets,
-        dry_run=dry_run)
+        dry_run=dry_run, isolate_by_build_name=build_file.isolate_by_build_name)
     if not isinstance(jenkins, JenkinsProxy):
         all_view_configs.update(views)
     groovy_data = {
@@ -191,12 +191,15 @@ def configure_release_jobs(
     ordered_pkg_tuples = topological_order_packages(cached_pkgs)
 
     other_build_files = [v for k, v in build_files.items() if k != release_build_name]
-
+    selected_pkg_names = (
+        whitelist_package_names if whitelist_package_names is not None else build_file.slice_packages
+    )
+    enabled_pkg_names = []
     all_source_job_names = []
     all_binary_job_names = []
     for pkg_name in [p.name for _, p in ordered_pkg_tuples]:
-        if whitelist_package_names:
-            if pkg_name not in whitelist_package_names:
+        if selected_pkg_names:
+            if pkg_name not in selected_pkg_names:
                 print("Skipping package '%s' not in the explicitly passed list" %
                       pkg_name, file=sys.stderr)
                 continue
@@ -217,10 +220,14 @@ def configure_release_jobs(
             print(("Skipping package '%s' in repository '%s': no release " +
                    "version") % (pkg_name, repo_name), file=sys.stderr)
             continue
+        if not is_disabled:
+            enabled_pkg_names.append(pkg_name)
 
         for os_name, os_code_name in platforms:
             other_build_files_same_platform = []
-            for other_build_file in other_build_files:
+            for other_build_file in ([] if build_file.isolate_by_build_name else other_build_files):
+                if other_build_file.isolate_by_build_name:
+                    continue
                 if os_name not in other_build_file.targets:
                     continue
                 if os_code_name not in other_build_file.targets[os_name]:
@@ -253,6 +260,13 @@ def configure_release_jobs(
                         all_job_configs[binary_job_name] = job_configs[binary_job_name]
             except JobValidationError as e:
                 print(e.message, file=sys.stderr)
+
+    if build_file.pipeline_jobs and platforms:
+        u_jobs = configure_pipeline_utility_jobs(
+            config, build_file, rosdistro_name, release_build_name,
+            platforms, cached_pkgs, pkg_names, enabled_pkg_names, jenkins=jenkins, dry_run=dry_run)
+        if not isinstance(jenkins, JenkinsProxy):
+            all_job_configs.update(u_jobs)
 
     groovy_data['expected_num_jobs'] = len(all_job_configs)
     groovy_data['job_prefixes_and_names'] = {}
@@ -305,6 +319,8 @@ def configure_release_jobs(
                         pkg_names)
                 else:
                     filtered_pkg_names = pkg_names
+                if other_build_file.slice_packages:
+                    filtered_pkg_names = set(filtered_pkg_names) & set(other_build_file.slice_packages)
                 for pkg_name in sorted(filtered_pkg_names):
                     pkg = other_dist_file.release_packages[pkg_name]
                     repo_name = pkg.repository_name
@@ -316,11 +332,13 @@ def configure_release_jobs(
 
                     other_job_name = get_sourcedeb_job_name(
                         rosdistro_name, other_release_build_name,
-                        pkg_name, os_name, os_code_name)
+                        pkg_name, os_name, os_code_name,
+                        isolate_by_build_name=other_build_file.isolate_by_build_name)
                     other_source_job_names.append(other_job_name)
 
             source_view_prefix = get_release_source_view_name(
-                rosdistro_name, os_name, os_code_name)
+                rosdistro_name, os_name, os_code_name,
+                release_build_name=release_build_name if build_file.isolate_by_build_name else None)
             source_job_prefix = '%s__' % source_view_prefix
             excluded_job_names = set([
                 j for j in (all_source_job_names + other_source_job_names)
@@ -465,7 +483,7 @@ def configure_release_job(
             (build_file.notify_maintainers or
              build_file.abi_incompatibility_assumed):
         cached_pkgs = _get_and_parse_distribution_cache(
-            index, rosdistro_name, [pkg_name],
+            index, rosdistro_name, pkg_names if build_file.slice_packages else [pkg_name],
             include_test_deps=build_file.include_test_dependencies,
             include_group_deps=build_file.include_group_dependencies,
             disable_groups_workaround=build_file.include_group_dependencies)
@@ -479,7 +497,7 @@ def configure_release_job(
             targets.append((os_name, os_code_name, arch))
         configure_release_views(
             jenkins, rosdistro_name, release_build_name, targets,
-            dry_run=dry_run)
+            dry_run=dry_run, isolate_by_build_name=build_file.isolate_by_build_name)
 
     if generate_import_package_job:
         configure_import_package_job(
@@ -509,7 +527,8 @@ def configure_release_job(
     # generate a job which all build files agree on
     source_job_name = get_sourcedeb_job_name(
         rosdistro_name, release_build_name,
-        pkg_name, os_name, os_code_name)
+        pkg_name, os_name, os_code_name,
+        isolate_by_build_name=build_file.isolate_by_build_name)
 
     # while the package is disabled in the current build file
     # it might be used by sibling build files
@@ -548,7 +567,11 @@ def configure_release_job(
                    "yet in the rosdistro cache") % pkg_name, file=sys.stderr)
             return source_job_names, binary_job_names, job_configs
         skip_rosdep_keys = sorted(dependency_names.intersection(build_file.package_ignore_list))
-        dependency_names.difference_update(build_file.package_ignore_list)
+        dependency_names = (
+            _get_induced_slice_dependencies(
+                pkg_name, cached_pkgs, pkg_names, set(build_file.slice_packages), build_file)
+            if build_file.slice_packages
+            else dependency_names.difference(build_file.package_ignore_list))
 
     # binarydeb jobs
     for arch in build_file.targets[os_name][os_code_name]:
@@ -563,7 +586,7 @@ def configure_release_job(
             get_binarydeb_job_name(
                 rosdistro_name, release_build_name,
                 dependency_name, os_name, os_code_name, arch)
-            for dependency_name in dependency_names]
+            for dependency_name in sorted(dependency_names)]
 
         job_config = _get_binarydeb_job_config(
             config_url, rosdistro_name, release_build_name,
@@ -583,14 +606,15 @@ def configure_release_job(
 
 
 def configure_release_views(
-        jenkins, rosdistro_name, release_build_name, targets, dry_run=False):
+        jenkins, rosdistro_name, release_build_name, targets, dry_run=False,
+        isolate_by_build_name=False):
     from ros_buildfarm.jenkins import configure_view
     views = {}
 
     for os_name, os_code_name, arch in targets:
         view_name = get_release_view_name(
             rosdistro_name, release_build_name, os_name, os_code_name,
-            arch)
+            arch, isolate_by_build_name=isolate_by_build_name)
         if arch == 'source':
             include_regex = '%s__.+__%s_%s__source' % \
                 (view_name, os_name, os_code_name)
@@ -601,6 +625,11 @@ def configure_release_views(
             jenkins, view_name, include_regex=include_regex,
             template_name='dashboard_view_all_jobs.xml.em', dry_run=dry_run)
 
+    if isolate_by_build_name:
+        rel_view = get_release_job_prefix(rosdistro_name, release_build_name)
+        views[rel_view] = configure_view(
+            jenkins, rel_view, include_regex='^(%s_.+|Lrel_poc_clean-slice-packages)$' % rel_view, dry_run=dry_run)
+
     return views
 
 
@@ -610,10 +639,13 @@ def _get_sourcedeb_job_config(
         pkg_name, repo_name, release_repository, cached_pkgs=None,
         is_disabled=False, other_build_files_same_platform=None):
     package_format = package_format_mapping[os_name]
-    template_name = 'release/%s/sourcepkg_job.xml.em' % package_format
+    tpl = 'sourcepkg_pipeline_job.xml.em' if build_file.pipeline_jobs else 'sourcepkg_job.xml.em'
+    template_name = 'release/%s/%s' % (package_format, tpl)
 
     repository_args, script_generating_key_files = \
         get_repositories_and_script_generating_key_files(build_file=build_file)
+    repository_urls, repository_keys = _dedupe_repositories(build_file=build_file)
+    iso = release_build_name if build_file.isolate_by_build_name else None
 
     sourcedeb_files = [
         'sourcedeb/*.debian.tar.gz',
@@ -654,9 +686,11 @@ def _get_sourcedeb_job_config(
 
         'disabled': is_disabled,
 
-        'ros_buildfarm_repository': get_repository(),
+        'ros_buildfarm_repository': get_repository(build_file=build_file),
 
         'script_generating_key_files': script_generating_key_files,
+        'repository_urls': repository_urls,
+        'repository_keys': repository_keys,
 
         'rosdistro_index_url': config.rosdistro_index_url,
         'rosdistro_name': rosdistro_name,
@@ -670,7 +704,7 @@ def _get_sourcedeb_job_config(
         'sourcedeb_files': sourcedeb_files,
 
         'import_package_job_name': get_import_package_job_name(
-            rosdistro_name, package_format),
+            rosdistro_name, package_format, release_build_name=iso),
         'debian_package_name': get_os_package_name(
             rosdistro_name, pkg_name),
 
@@ -684,6 +718,9 @@ def _get_sourcedeb_job_config(
         'credential_id': build_file.upload_credential_id,
 
         'git_ssh_credential_id': config.git_ssh_credential_id,
+        'upload_mode': build_file.upload_mode, 'ssh_config_name': build_file.ssh_config_name,
+        'pipeline_shared_library': build_file.pipeline_shared_library,
+        'orchestration_mode': build_file.orchestration_mode, 'docker_mode': build_file.docker_mode,
     }
     job_config = expand_template(template_name, job_data)
     return job_config
@@ -698,10 +735,13 @@ def _get_binarydeb_job_config(
         docker_base_image_override=None,
         skip_rosdep_keys=None):
     package_format = package_format_mapping[os_name]
-    template_name = 'release/%s/binarypkg_job.xml.em' % package_format
+    tpl = 'binarypkg_pipeline_job.xml.em' if build_file.pipeline_jobs else 'binarypkg_job.xml.em'
+    template_name = 'release/%s/%s' % (package_format, tpl)
 
     repository_args, script_generating_key_files = \
         get_repositories_and_script_generating_key_files(build_file=build_file)
+    repository_urls, repository_keys = _dedupe_repositories(build_file=build_file)
+    iso = release_build_name if build_file.isolate_by_build_name else None
     repository_args.append(
         '--target-repository ' + build_file.target_repository)
 
@@ -718,7 +758,7 @@ def _get_binarydeb_job_config(
             for var, value in sorted(build_file.build_environment_variables.items())]
 
     sync_to_testing_job_name = [get_sync_packages_to_testing_job_name(
-        rosdistro_name, os_name, os_code_name, arch)]
+        rosdistro_name, os_name, os_code_name, arch, release_build_name=iso)]
 
     maintainer_emails = _get_maintainer_emails(cached_pkgs, pkg_name) \
         if build_file.notify_maintainers \
@@ -738,9 +778,12 @@ def _get_binarydeb_job_config(
 
         'upstream_projects': upstream_job_names,
 
-        'ros_buildfarm_repository': get_repository(),
+        'ros_buildfarm_repository': get_repository(build_file=build_file),
 
         'script_generating_key_files': script_generating_key_files,
+        'repository_urls': repository_urls,
+        'repository_keys': repository_keys,
+        'target_repository': build_file.target_repository,
 
         'rosdistro_index_url': config.rosdistro_index_url,
         'rosdistro_name': rosdistro_name,
@@ -757,7 +800,7 @@ def _get_binarydeb_job_config(
         'build_environment_variables': build_environment_variables,
 
         'import_package_job_name': get_import_package_job_name(
-            rosdistro_name, package_format),
+            rosdistro_name, package_format, release_build_name=iso),
         'debian_package_name': get_os_package_name(
             rosdistro_name, pkg_name),
 
@@ -777,6 +820,9 @@ def _get_binarydeb_job_config(
         'shared_ccache': build_file.shared_ccache,
 
         'docker_base_image_override': docker_base_image_override,
+        'upload_mode': build_file.upload_mode, 'ssh_config_name': build_file.ssh_config_name,
+        'pipeline_shared_library': build_file.pipeline_shared_library,
+        'orchestration_mode': build_file.orchestration_mode, 'docker_mode': build_file.docker_mode,
     }
     job_config = expand_template(template_name, job_data)
     return job_config
@@ -799,7 +845,8 @@ def configure_import_package_job(
     assert len(package_formats) == 1
     package_format = package_formats.pop()
 
-    job_name = get_import_package_job_name(rosdistro_name, package_format)
+    iso = release_build_name if build_file.isolate_by_build_name else None
+    job_name = get_import_package_job_name(rosdistro_name, package_format, release_build_name=iso)
     job_config = _get_import_package_job_config(build_file, package_format)
 
     # jenkinsapi.jenkins.Jenkins evaluates to false if job count is zero
@@ -809,8 +856,8 @@ def configure_import_package_job(
     return (job_name, job_config)
 
 
-def get_import_package_job_name(rosdistro_name, package_format):
-    view_name = get_release_job_prefix(rosdistro_name)
+def get_import_package_job_name(rosdistro_name, package_format, release_build_name=None):
+    view_name = get_release_job_prefix(rosdistro_name, release_build_name=release_build_name)
     return '%s_import-package%s' % (
         view_name, '' if package_format == 'deb' else '-' + package_format)
 
@@ -821,7 +868,7 @@ def _get_import_package_job_config(build_file, package_format):
         'target_queue': build_file.target_queue,
         'abi_incompatibility_assumed': build_file.abi_incompatibility_assumed,
         'notify_emails': build_file.notify_emails,
-        'ros_buildfarm_repository': get_repository(),
+        'ros_buildfarm_repository': get_repository(build_file=build_file),
     }
     job_config = expand_template(template_name, job_data)
     return job_config
@@ -839,8 +886,9 @@ def configure_sync_packages_to_testing_job(
         from ros_buildfarm.jenkins import connect
         jenkins = connect(config.jenkins_url)
 
+    iso = release_build_name if build_file.isolate_by_build_name else None
     job_name = get_sync_packages_to_testing_job_name(
-        rosdistro_name, os_name, os_code_name, arch)
+        rosdistro_name, os_name, os_code_name, arch, release_build_name=iso)
     job_config = _get_sync_packages_to_testing_job_config(
         config_url, rosdistro_name, release_build_name, os_name, os_code_name,
         arch, config, build_file)
@@ -853,8 +901,8 @@ def configure_sync_packages_to_testing_job(
 
 
 def get_sync_packages_to_testing_job_name(
-        rosdistro_name, os_name, os_code_name, arch):
-    view_name = get_release_job_prefix(rosdistro_name)
+        rosdistro_name, os_name, os_code_name, arch, release_build_name=None):
+    view_name = get_release_job_prefix(rosdistro_name, release_build_name=release_build_name)
     return '%s_sync-packages-to-testing%s_%s_%s' % (
         view_name, '' if package_format_mapping[os_name] == 'deb' else '_' + os_name,
         os_code_name, arch)
@@ -868,9 +916,10 @@ def _get_sync_packages_to_testing_job_config(
 
     repository_args, script_generating_key_files = \
         get_repositories_and_script_generating_key_files(config=config)
+    iso = release_build_name if build_file.isolate_by_build_name else None
 
     job_data = {
-        'ros_buildfarm_repository': get_repository(),
+        'ros_buildfarm_repository': get_repository(build_file=build_file),
 
         'script_generating_key_files': script_generating_key_files,
 
@@ -883,7 +932,7 @@ def _get_sync_packages_to_testing_job_config(
         'repository_args': repository_args,
 
         'import_package_job_name': get_import_package_job_name(
-            rosdistro_name, package_format),
+            rosdistro_name, package_format, release_build_name=iso),
 
         'notify_emails': build_file.notify_emails,
     }
@@ -899,6 +948,8 @@ def configure_sync_packages_to_main_job(
     if build_file is None:
         build_files = get_release_build_files(config, rosdistro_name)
         build_file = build_files[release_build_name]
+    if build_file.isolate_by_build_name:
+        return (None, None)
     if jenkins is None:
         from ros_buildfarm.jenkins import connect
         jenkins = connect(config.jenkins_url)
@@ -944,7 +995,7 @@ def _get_sync_packages_to_main_job_config(
 
     template_name = 'release/%s/sync_packages_to_main_job.xml.em' % package_format
     job_data = {
-        'ros_buildfarm_repository': get_repository(),
+        'ros_buildfarm_repository': get_repository(build_file=build_file),
         'rosdistro_name': rosdistro_name,
 
         'deb_sync_to_main_job_name': get_sync_packages_to_main_job_name(rosdistro_name, 'deb'),
@@ -954,6 +1005,100 @@ def _get_sync_packages_to_main_job_config(
     }
     job_config = expand_template(template_name, job_data)
     return job_config
+
+
+def _pkg_direct_deps(pkg, cached_pkgs, all_pkg_names, bf):
+    return get_direct_dependencies(
+        pkg, cached_pkgs, all_pkg_names, bf.include_test_dependencies, bf.include_group_dependencies)
+
+
+def _dedupe_repositories(build_file):
+    seen = {}
+    for url, key in zip(build_file.repository_urls, build_file.repository_keys):
+        seen.setdefault(url, key)
+    return list(seen), list(seen.values())
+
+
+def _get_induced_slice_dependencies(pkg_name, cached_pkgs, all_pkg_names, slice_set, build_file):
+    visited_ext, induced, ignore_set = set(), set(), set(build_file.package_ignore_list)
+    stack = list(_pkg_direct_deps(pkg_name, cached_pkgs, all_pkg_names, build_file) or ())
+    while stack:
+        dep = stack.pop()
+        if dep in ignore_set or dep == pkg_name:
+            continue
+        if dep in slice_set:
+            induced.add(dep)
+        elif dep not in visited_ext:
+            visited_ext.add(dep)
+            stack.extend(_pkg_direct_deps(dep, cached_pkgs, all_pkg_names, build_file) or ())
+    return induced
+
+
+def _compute_wave_tiers(pkg_list, pkg_deps):
+    active_set, depths = set(pkg_list), {}
+
+    def _depth(pkg, visiting=frozenset()):
+        if pkg not in depths:
+            deps = [d for d in pkg_deps.get(pkg, ()) if d in active_set and d not in visiting]
+            depths[pkg] = 0 if not deps else 1 + max(_depth(d, visiting | {pkg}) for d in deps)
+        return depths[pkg]
+
+    max_wave = max((_depth(p) for p in pkg_list), default=-1)
+    return [sorted(p for p in pkg_list if depths[p] == w) for w in range(max_wave + 1)]
+
+
+def configure_pipeline_utility_jobs(
+        config, build_file, rosdistro_name, release_build_name,
+        platforms, cached_pkgs, all_pkg_names, enabled_pkg_names, jenkins=False, dry_run=False):
+    os_name, os_code_name = platforms[0]
+    arch = sorted(build_file.targets[os_name][os_code_name])[0]
+    iso = release_build_name if build_file.isolate_by_build_name else None
+    target_set = set(build_file.slice_packages or enabled_pkg_names)
+    pkg_deps = {
+        p: _get_induced_slice_dependencies(p, cached_pkgs, all_pkg_names, target_set, build_file)
+        if build_file.slice_packages
+        else (_pkg_direct_deps(p, cached_pkgs, all_pkg_names, build_file) or set()) & target_set
+        for p in enabled_pkg_names
+    }
+    wave_pkgs = _compute_wave_tiers(enabled_pkg_names, pkg_deps)
+    source_jobs = [get_sourcedeb_job_name(
+        rosdistro_name, release_build_name, p, os_name, os_code_name,
+        isolate_by_build_name=build_file.isolate_by_build_name) for w in wave_pkgs for p in w]
+    binary_waves = [[get_binarydeb_job_name(
+        rosdistro_name, release_build_name, p, os_name, os_code_name, arch) for p in w] for w in wave_pkgs]
+    sync_job = get_sync_packages_to_testing_job_name(
+        rosdistro_name, os_name, os_code_name, arch, release_build_name=iso)
+    job_name = '%s_pipeline-trigger-wave' % get_release_job_prefix(rosdistro_name, release_build_name)
+    wave_cfg = {
+        'rosdistroName': rosdistro_name, 'releaseBuildName': release_build_name,
+        'osName': os_name, 'osCodeName': os_code_name, 'arch': arch,
+        'orchestrationMode': build_file.orchestration_mode, 'dockerMode': build_file.docker_mode,
+        'jobTimeoutMinutes': 180, 'timeoutMinutes': 360,
+        'sourceJobs': source_jobs, 'binaryWaves': binary_waves, 'syncJobName': sync_job,
+    }
+    job_xml = expand_template('release/pipeline_utility_job.xml.em', {
+        'job_priority': 35, 'pipeline_shared_library': build_file.pipeline_shared_library,
+        'entrypoint_name': 'rosReleaseWaveOrchestrator', 'entrypoint_config': wave_cfg,
+        'parameters': [{'type': 'string', 'name': 'initial_completed_jobs',
+                        'description': 'Comma-separated job names already completed'}],
+    })
+    if isinstance(jenkins, object) and jenkins is not False:
+        from ros_buildfarm.jenkins import configure_job
+        configure_job(jenkins, job_name, job_xml, dry_run=dry_run)
+    return OrderedDict([(job_name, job_xml)])
+
+
+def configure_clean_slice_packages_job(
+        rosdistro_name, os_code_name, slice_packages,
+        job_name='Lrel_poc_clean-slice-packages', jenkins=False, dry_run=False):
+    job_xml = expand_template('release/deb/clean_slice_packages_job.xml.em', {
+        'os_code_name': os_code_name,
+        'debian_pkg_names': [get_os_package_name(rosdistro_name, p) for p in slice_packages],
+    })
+    if isinstance(jenkins, object) and jenkins is not False:
+        from ros_buildfarm.jenkins import configure_job
+        configure_job(jenkins, job_name, job_xml, dry_run=dry_run)
+    return (job_name, job_xml)
 
 
 def _get_all_sync_targets(config, rosdistro_name, package_format):
@@ -1018,6 +1163,8 @@ def partition_packages(
 
     distribution = get_cached_distribution(index, rosdistro_name, cache=dist_cache)
     pkg_names = filter_buildfile_packages_recursively(all_pkg_names, build_file, distribution)
+    if build_file.slice_packages:
+        pkg_names &= set(build_file.slice_packages)
     for pkg_name in sorted(pkg_names):
         debian_pkg_name = get_os_package_name(rosdistro_name, pkg_name)
         if debian_pkg_name in repo_index:

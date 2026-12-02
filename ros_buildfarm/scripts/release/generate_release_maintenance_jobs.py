@@ -63,15 +63,16 @@ def main(argv=sys.argv[1:]):
         args, config, build_file)
     trigger_missed_jobs_job_config = get_trigger_missed_jobs_job_config(
         args, config, build_file)
-    import_upstream_job_config = get_import_upstream_job_config(
-        args, config, build_file, package_format)
+    import_upstream_job_config = None if build_file.isolate_by_build_name else (
+        get_import_upstream_job_config(args, config, build_file, package_format))
     trigger_broken_with_non_broken_upstream_job_config = \
         _get_trigger_broken_with_non_broken_upstream_job_config(
             args.rosdistro_name, args.release_build_name, build_file)
 
     jenkins = connect(config.jenkins_url)
 
-    configure_management_view(jenkins, dry_run=args.dry_run)
+    if not build_file.isolate_by_build_name:
+        configure_management_view(jenkins, dry_run=args.dry_run)
 
     job_name = '%s_%s' % (group_name, 'reconfigure-jobs')
     configure_job(
@@ -86,9 +87,10 @@ def main(argv=sys.argv[1:]):
         jenkins, job_name, trigger_missed_jobs_job_config,
         dry_run=args.dry_run)
 
-    job_name = 'import_upstream%s' % ('' if package_format == 'deb' else '_' + package_format)
-    configure_job(
-        jenkins, job_name, import_upstream_job_config, dry_run=args.dry_run)
+    if not build_file.isolate_by_build_name:
+        job_name = 'import_upstream%s' % ('' if package_format == 'deb' else '_' + package_format)
+        configure_job(
+            jenkins, job_name, import_upstream_job_config, dry_run=args.dry_run)
 
     job_name = '%s_%s' % \
         (group_name, 'trigger-broken-with-non-broken-upstream')
@@ -97,26 +99,31 @@ def main(argv=sys.argv[1:]):
         dry_run=args.dry_run)
 
 
+def _is_wave_pipeline(build_file):
+    return bool(getattr(build_file, 'pipeline_jobs', False)
+                and getattr(build_file, 'orchestration_mode', '') == 'wave-orchestrator')
+
+
 def get_reconfigure_jobs_job_config(args, config, build_file):
     template_name = 'release/release_reconfigure-jobs_job.xml.em'
     return _get_job_config(
-        args, config, build_file.notify_emails, template_name)
+        args, config, build_file.notify_emails, template_name, build_file=build_file)
 
 
 def get_trigger_jobs_job_config(args, config, build_file):
     template_name = 'release/release_trigger-jobs_job.xml.em'
-    data = {'missed_jobs': False}
+    data = {'missed_jobs': False, 'disabled': _is_wave_pipeline(build_file)}
     return _get_job_config(
         args, config, build_file.notify_emails, template_name,
-        additional_data=data)
+        additional_data=data, build_file=build_file)
 
 
 def get_trigger_missed_jobs_job_config(args, config, build_file):
     template_name = 'release/release_trigger-jobs_job.xml.em'
-    data = {'missed_jobs': True}
+    data = {'missed_jobs': True, 'disabled': _is_wave_pipeline(build_file)}
     return _get_job_config(
         args, config, build_file.notify_emails, template_name,
-        additional_data=data)
+        additional_data=data, build_file=build_file)
 
 
 def get_import_upstream_job_config(args, config, build_file, package_format):
@@ -127,7 +134,7 @@ def get_import_upstream_job_config(args, config, build_file, package_format):
     }
     return _get_job_config(
         args, config, config.notify_emails, template_name,
-        additional_data=data)
+        additional_data=data, build_file=build_file)
 
 
 def _get_all_import_targets(config, package_format):
@@ -152,7 +159,7 @@ def _get_all_import_targets(config, package_format):
 
 
 def _get_job_config(
-    args, config, recipients, template_name, additional_data=None
+    args, config, recipients, template_name, additional_data=None, build_file=None
 ):
     repository_args, script_generating_key_files = \
         get_repositories_and_script_generating_key_files(config=config)
@@ -166,7 +173,8 @@ def _get_job_config(
         'release_build_name': args.release_build_name,
         'repository_args': repository_args,
 
-        'ros_buildfarm_repository': get_repository(),
+        'ros_buildfarm_repository': get_repository(build_file=build_file),
+        'disable_cron_triggers': getattr(build_file, 'disable_cron_triggers', False),
 
         'credentials_src': os.path.join(
             '~', os.path.dirname(get_relative_credential_path())),
@@ -184,11 +192,13 @@ def _get_trigger_broken_with_non_broken_upstream_job_config(
         rosdistro_name, release_build_name, build_file):
     template_name = \
         'release/release_trigger-broken-with-non-broken-upstream_job.xml.em'
+    iso = release_build_name if getattr(build_file, 'isolate_by_build_name', False) else None
     job_data = {
         'source_project_name_prefix': get_release_source_view_prefix(
-            rosdistro_name),
+            rosdistro_name, release_build_name=iso),
         'binary_project_name_prefix': get_release_binary_view_prefix(
             rosdistro_name, release_build_name),
+        'disable_cron_triggers': getattr(build_file, 'disable_cron_triggers', False),
 
         'recipients': build_file.notify_emails,
     }
